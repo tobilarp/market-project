@@ -255,7 +255,7 @@
 
 <section>
   <h2>Benchmarks</h2>
-  <p class="note">Latest close against the previous close.</p>
+  <p class="note" id="bmnote">Latest close against the previous close.</p>
   <div class="kpi" id="kpi"></div>
 </section>
 
@@ -462,11 +462,12 @@ function spark(path){
 
 function seriesOf(hist){
   const out={};
-  // Only settled closes form the baseline. A snapshot taken while the market
-  // was still open is a price, not a session, and would skew the z-scores.
-  for(const s of hist.snapshots.filter(s=>s.final!==false))
+  // Every snapshot is kept so the newest reading can be shown even when it was
+  // taken mid-session. Whether it settled travels with each point: a
+  // provisional price is displayed, but never counted into a z-score baseline.
+  for(const s of hist.snapshots)
     for(const [sym,q] of Object.entries(s.quotes))
-      (out[sym]??=[]).push({date:s.date, dp:q.dp, c:q.c});
+      (out[sym]??=[]).push({date:s.date, dp:q.dp, c:q.c, final:s.final!==false});
   return out;
 }
 
@@ -480,11 +481,15 @@ function render(hist){
   }
 
   const latest=snaps[snaps.length-1], q=latest.quotes, n=snaps.length;
+  // A snapshot collected while the market was still open: a price, not a close.
+  const prov = latest.final===false;
+  const settledN = snaps.filter(s=>s.final!==false).length;
+  const atUTC = new Date(latest.collected_at).toISOString().slice(11,16);
   const ser=seriesOf(hist), news=meta.news||[];
   const nm=s=>wl[s]?.name||s;
 
   document.getElementById('stamp').textContent =
-    `Latest snapshot ${latest.date} · collected ${new Date(latest.collected_at).toISOString().slice(11,16)} UTC · ${n} session${n===1?'':'s'} on file`;
+    `Latest snapshot ${latest.date}${prov?' (provisional)':''} · collected ${atUTC} UTC · ${settledN} settled session${settledN===1?'':'s'} on file`;
 
   /* ---------- sector maths (drives the hero + chart) ---------- */
   const spy = q.SPY?.dp ?? 0;
@@ -496,7 +501,10 @@ function render(hist){
   /* ---------- hero: mechanical one-liner ---------- */
   const parts=[];
   if(q.SPY){
-    parts.push(`The S&P 500 ${spy>0.05?'rose':spy<-0.05?'fell':'closed flat at'} <span class="em ${cl(spy)}">${pct(spy)}</span>`);
+    const verb = spy>0.05 ? (prov?'is up':'rose')
+               : spy<-0.05 ? (prov?'is down':'fell')
+               : (prov?'is flat at':'closed flat at');
+    parts.push(`The S&P 500 ${verb} <span class="em ${cl(spy)}">${pct(spy)}</span>`);
   }
   if(sect.length>1){
     const L=sect[0], G=sect[sect.length-1];
@@ -508,7 +516,7 @@ function render(hist){
   if(commods.length) parts.push(`the largest commodity move was <span class="em">${commods[0].name}</span> at ${pct(commods[0].dp)}`);
 
   document.getElementById('hero').innerHTML = `<div class="hero">
-    <div class="eyebrow">Session summary · ${latest.date}</div>
+    <div class="eyebrow">Session summary · ${latest.date}${prov?' · provisional':''}</div>
     <p>${parts.join('; ')}.</p>
   </div>`;
 
@@ -521,6 +529,21 @@ function render(hist){
       about ${need} more trading day${need===1?'':'s'} to go. Until then the screen below
       ranks raw moves by size and reports no flags.
       <div class="bar"><i style="width:${Math.min(100,n/(MIN_OBS+1)*100).toFixed(0)}%"></i></div>
+    </div>`;
+  }
+
+  const bmn=document.getElementById('bmnote');
+  if(bmn) bmn.textContent = prov
+    ? 'Latest price against the previous close — the market was still open when these were taken, so they are not closing figures.'
+    : 'Latest close against the previous close.';
+
+  if(prov){
+    document.getElementById('banner').innerHTML += `<div class="banner">
+      <b>The latest reading is provisional.</b> The collector ran at ${atUTC} UTC on ${latest.date},
+      while the US market was still open, so every figure for that date is a mid-session price
+      rather than a closing price. It is shown rather than hidden, but it forms no part of any
+      fund's z-score baseline — only settled closes do. The next run to land after a close
+      replaces it with the real one.
     </div>`;
   }
 
@@ -636,13 +659,18 @@ function render(hist){
   }
   const rows=Object.entries(ser).map(([sym,h])=>{
     const last=h[h.length-1];
+    // Two different things that used to be conflated: a symbol that failed to
+    // collect at all (stale), and a newest reading that simply has not settled
+    // yet (provisional). The first has no move to show; the second has one.
     const stale=last.date!==latest.date;
-    const prior=preOf(sym).concat((stale?h:h.slice(0,-1)).map(d=>d.dp));
+    const settled=h.filter(d=>d.final);
+    const prior=preOf(sym).concat(
+      ((stale||!last.final)?settled:settled.slice(0,-1)).map(d=>d.dp));
     let z=null;
     if(!stale&&prior.length>=MIN_OBS){const s=sd(prior); if(s>0) z=(last.dp-mean(prior))/s;}
     const back=k=> (!stale && h.length>k) ? chg(h[h.length-1-k].c, last.c) : null;
     return {sym,name:nm(sym),cls:wl[sym]?.cls,dp:stale?null:last.dp,z,
-            obs:prior.length,stale,since:last.date,start:h[0].date,
+            obs:prior.length,stale,prov:!stale&&!last.final,since:last.date,start:h[0].date,
             w5:back(5), all:h.length>1?back(h.length-1):null,
             path:h.map(d=>chg(h[0].c,d.c)), sessions:h.length};
   });
@@ -662,6 +690,10 @@ function render(hist){
 
   const flagged = rows.filter(r=>r.z!==null&&Math.abs(r.z)>=2).length;
   const gaps = rows.filter(r=>r.stale);
+  const provNote = prov
+    ? ` The ${dshort(latest.date)} column holds mid-session prices taken at ${atUTC} UTC, not closes.
+        Each is scored against that fund's settled history; none of them has been added to a baseline.`
+    : '';
   const gapNote = gaps.length
     ? ` <strong>${gaps.length}</strong> (${gaps.map(r=>r.sym).join(', ')}) returned no data
         for this session, so ${gaps.length===1?'it is':'they are'} shown as no data rather than
@@ -674,7 +706,7 @@ function render(hist){
     : `All ${rows.length} instruments, grouped by exposure, biggest move first within each group. The unusual-move column stays empty until there is enough history to score against.`)
     + ` <em>Day</em> is the latest session; <em>5 sessions</em> and <em>Since ${dshort(firstDate)}</em> are cumulative, worked out from the closing prices rather than by adding the daily percentages up. ${dshort(firstDate)} is the first day this dashboard collected; a fund added later counts from its own first day, shown under its figure.`
     + ` <strong>Click any row</strong> to open that fund's price chart and every daily close.`
-    + gapNote;
+    + gapNote + provNote;
 
   // A cell for a multi-session move: an em-dash when this symbol has not been
   // collected for long enough to have one, rather than a misleading zero.
@@ -781,7 +813,7 @@ let _rz; window.addEventListener('resize',()=>{clearTimeout(_rz); _rz=setTimeout
 function daysOf(sym){
   const h=STATE.ser[sym], first=h[0];
   return h.map((d,i)=>{
-    const prior=preOf(sym).concat(h.slice(0,i).map(x=>x.dp));
+    const prior=preOf(sym).concat(h.slice(0,i).filter(x=>x.final).map(x=>x.dp));
     let z=null;
     if(prior.length>=MIN_OBS){const s=sd(prior); if(s>0) z=(d.dp-mean(prior))/s;}
     return {...d, since:chgPct(first.c,d.c), z, first:i===0};
@@ -805,10 +837,11 @@ function detailHTML(sym){
   </div>
   <p class="note" style="margin-top:8px">Closing price on every session since ${dlong(first.date)}, when this fund was first collected.
     The dashed line is that first close, so anywhere above it means the fund is up since tracking began.
-    ${stale?`<strong>No reading for the latest session (${dshort(latest.date)})</strong> — the last close shown is ${dshort(last.date)}.`:''}</p>
+    ${stale?`<strong>No reading for the latest session (${dshort(latest.date)})</strong> — the last close shown is ${dshort(last.date)}.`:''}
+    ${(!stale&&last.final===false)?`<strong>The ${dshort(last.date)} reading is provisional</strong> — it was taken while the market was open, so it is a price rather than a close.`:''}</p>
 
   <div class="dstats" style="--dcol:var(--c-${cls})">
-    <div class="tile"><div class="lab">Latest close</div><div class="val">${fmt(last.c)}</div>
+    <div class="tile"><div class="lab">${last.final===false?'Latest price':'Latest close'}</div><div class="val">${fmt(last.c)}</div>
       <div class="chg ${first===last?'flat':cl(last.dp)}">${first===last?'first reading':pct(last.dp)+' on the day'}</div><div class="sub2">${dlong(last.date)}</div></div>
     <div class="tile"><div class="lab">Since ${dshort(first.date)}</div><div class="val">${cum(days.length>1?last.since:null)}</div>
       <div class="sub2">from ${fmt(first.c)} to ${fmt(last.c)}</div></div>
